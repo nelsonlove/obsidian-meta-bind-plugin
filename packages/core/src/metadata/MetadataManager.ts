@@ -89,11 +89,14 @@ export class MetadataManager {
 	sources: Map<string, MetadataSource>;
 	defaultSource: string;
 	private cycleScheduler: CycleScheduler | undefined;
+	// Keyed weakly, so a deleted cache item takes its counter with it.
+	private readonly writeGenerations: WeakMap<IMetadataCacheItem, number>;
 
 	constructor() {
 		this.sources = new Map<string, MetadataSource>();
 		this.defaultSource = 'CHANGE_THE_DEFAULT_SOURCE';
 		this.cycleScheduler = undefined;
+		this.writeGenerations = new WeakMap<IMetadataCacheItem, number>();
 	}
 
 	public registerSource(source: MetadataSource): void {
@@ -459,6 +462,16 @@ export class MetadataManager {
 		this.updateCycleScheduler();
 	}
 
+	/**
+	 * The number of writes to a cache item so far. {@link MetadataManager.cycleSource} compares it
+	 * before and after a write-back, to see whether a write landed while the write-back was awaited.
+	 *
+	 * @param cacheItem
+	 */
+	private getWriteGeneration(cacheItem: IMetadataCacheItem): number {
+		return this.writeGenerations.get(cacheItem) ?? 0;
+	}
+
 	private async cycleSource(source: MetadataSource): Promise<void> {
 		const markedForDelete: IMetadataCacheItem[] = [];
 
@@ -468,9 +481,15 @@ export class MetadataManager {
 
 				// if the cache is dirty, sync the changes to the external source
 				if (cacheItem.dirty) {
+					// A write can land while the write-back is awaited, and the write-back may already
+					// have read the older value. Only clear `dirty` if no write happened in the meantime,
+					// otherwise the newer value would never be written back.
+					const writeGeneration = this.getWriteGeneration(cacheItem);
 					try {
 						await source.syncExternal(cacheItem);
-						cacheItem.dirty = false;
+						if (this.getWriteGeneration(cacheItem) === writeGeneration) {
+							cacheItem.dirty = false;
+						}
 					} catch (e) {
 						console.warn(`failed to sync changes to external source for ${source.id}`, e);
 					}
@@ -485,7 +504,9 @@ export class MetadataManager {
 					cacheItem.cyclesWithoutListeners += 1;
 				}
 				// if the cache is inactive, check if it should be deleted
+				// a dirty item is never deleted, since its write has not reached the external source yet
 				if (
+					!cacheItem.dirty &&
 					cacheItem.cyclesWithoutListeners > METADATA_CACHE_INACTIVE_CYCLE_THRESHOLD &&
 					source.shouldDelete(cacheItem)
 				) {
@@ -506,6 +527,7 @@ export class MetadataManager {
 		for (const cacheItem of markedForDelete) {
 			if (
 				cacheItem.subscriptions.length === 0 &&
+				!cacheItem.dirty &&
 				cacheItem.cyclesWithoutListeners > METADATA_CACHE_INACTIVE_CYCLE_THRESHOLD &&
 				source.shouldDelete(cacheItem)
 			) {
@@ -534,6 +556,7 @@ export class MetadataManager {
 
 		const cacheItem = source.writeCache(structuredClone(value), bindTarget);
 		cacheItem.dirty = true;
+		this.writeGenerations.set(cacheItem, this.getWriteGeneration(cacheItem) + 1);
 		cacheItem.externalWriteLock = METADATA_CACHE_EXTERNAL_WRITE_LOCK_DURATION;
 		this.notifyListeners(bindTarget, updateSourceUuid);
 
