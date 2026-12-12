@@ -546,6 +546,59 @@ describe('metadata manager cycle gate', () => {
 		expect(syncSpy).toHaveBeenCalledTimes(1);
 	});
 
+	test('should not lose a write that lands while the write-back is in flight', async () => {
+		const bindTarget = createBindTarget(testFilePath, ['var1']);
+		subscribe(manager, bindTarget);
+
+		manager.write(42, bindTarget);
+		const cacheItem = testSource.getCacheItems()[0];
+
+		// hold the first write-back open, so that a second write can land while it is awaited
+		let releaseSync: () => void = () => {};
+		const syncSpy = spyOn(testSource, 'syncExternal').mockImplementationOnce(
+			() => new Promise<void>(resolve => (releaseSync = resolve)),
+		);
+
+		const cyclePromise = manager.cycle();
+		expect(syncSpy).toHaveBeenCalledTimes(1);
+
+		// this write lands during the await; the write-back in flight may already have read the old value
+		manager.write(43, bindTarget);
+		releaseSync();
+		await cyclePromise;
+
+		// the second write has not been written back yet, so the cache item must still be dirty
+		expect(cacheItem.dirty).toBe(true);
+		expect(manager.hasCycleWork()).toBe(true);
+
+		// the next cycle writes it back
+		await manager.cycle();
+
+		expect(syncSpy).toHaveBeenCalledTimes(2);
+		expect(cacheItem.dirty).toBe(false);
+		expect(cacheItem.data.var1).toBe(43);
+	});
+
+	test('should keep a cache item dirty when its write-back fails', async () => {
+		const bindTarget = createBindTarget(testFilePath, ['var1']);
+		subscribe(manager, bindTarget);
+
+		manager.write(42, bindTarget);
+		const cacheItem = testSource.getCacheItems()[0];
+
+		const warnSpy = spyOn(console, 'warn').mockImplementation(() => {});
+		spyOn(testSource, 'syncExternal').mockImplementationOnce(() => Promise.reject(new Error('sync failed')));
+
+		await manager.cycle();
+		warnSpy.mockRestore();
+
+		expect(cacheItem.dirty).toBe(true);
+
+		await manager.cycle();
+
+		expect(cacheItem.dirty).toBe(false);
+	});
+
 	test('should keep cycling a non deletable cache item until its write lock has expired', async () => {
 		// the global memory cache item is never deleted, so it isolates the dirty/write lock drain
 		const bindTarget = createGlobalBindTarget(['var1']);
