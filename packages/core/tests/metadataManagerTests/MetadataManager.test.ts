@@ -553,11 +553,20 @@ describe('metadata manager cycle gate', () => {
 		manager.write(42, bindTarget);
 		const cacheItem = testSource.getCacheItems()[0];
 
+		// record what each write-back sees, since `data` already holds the newest value right after a write
+		const syncedData: Metadata[] = [];
+		const originalSync = testSource.syncExternal.bind(testSource);
 		// hold the first write-back open, so that a second write can land while it is awaited
 		let releaseSync: () => void = () => {};
-		const syncSpy = spyOn(testSource, 'syncExternal').mockImplementationOnce(
-			() => new Promise<void>(resolve => (releaseSync = resolve)),
-		);
+		const syncSpy = spyOn(testSource, 'syncExternal')
+			.mockImplementationOnce(item => {
+				syncedData.push(structuredClone(item.data));
+				return new Promise<void>(resolve => (releaseSync = resolve));
+			})
+			.mockImplementation(item => {
+				syncedData.push(structuredClone(item.data));
+				return originalSync(item);
+			});
 
 		const cyclePromise = manager.cycle();
 		expect(syncSpy).toHaveBeenCalledTimes(1);
@@ -575,8 +584,9 @@ describe('metadata manager cycle gate', () => {
 		await manager.cycle();
 
 		expect(syncSpy).toHaveBeenCalledTimes(2);
+		expect(syncedData[0].var1).toBe(42);
+		expect(syncedData[1].var1).toBe(43);
 		expect(cacheItem.dirty).toBe(false);
-		expect(cacheItem.data.var1).toBe(43);
 	});
 
 	test('should keep a cache item dirty when its write-back fails', async () => {
@@ -597,6 +607,39 @@ describe('metadata manager cycle gate', () => {
 		await manager.cycle();
 
 		expect(cacheItem.dirty).toBe(false);
+	});
+
+	test('should not garbage collect a cache item that is still dirty', async () => {
+		const bindTarget = createBindTarget(testFilePath, ['var1']);
+		const s1 = subscribe(manager, bindTarget);
+
+		manager.write(42, bindTarget);
+		s1.subscription.unsubscribe();
+
+		// the item has no listeners and this cycle pushes it past the inactivity threshold
+		const cacheItem = testSource.getCacheItems()[0];
+		cacheItem.cyclesWithoutListeners = METADATA_CACHE_INACTIVE_CYCLE_THRESHOLD;
+
+		// the write-back fails, so the item stays dirty
+		const warnSpy = spyOn(console, 'warn').mockImplementation(() => {});
+		const syncSpy = spyOn(testSource, 'syncExternal').mockImplementationOnce(() =>
+			Promise.reject(new Error('sync failed')),
+		);
+
+		await manager.cycle();
+		warnSpy.mockRestore();
+
+		// a dirty item must not be dropped, or its write never reaches the external source
+		expect(cacheItem.dirty).toBe(true);
+		expect(testSource.getCacheItems()).toContain(cacheItem);
+		expect(manager.hasCycleWork()).toBe(true);
+
+		// the next cycle writes it back, and then the clean item is collected as before
+		await manager.cycle();
+
+		expect(syncSpy).toHaveBeenCalledTimes(2);
+		expect(cacheItem.dirty).toBe(false);
+		expect(testSource.getCacheItems().length).toBe(0);
 	});
 
 	test('should keep cycling a non deletable cache item until its write lock has expired', async () => {

@@ -504,7 +504,9 @@ export class MetadataManager {
 					cacheItem.cyclesWithoutListeners += 1;
 				}
 				// if the cache is inactive, check if it should be deleted
+				// a dirty item is never deleted, since its write has not reached the external source yet
 				if (
+					!cacheItem.dirty &&
 					cacheItem.cyclesWithoutListeners > METADATA_CACHE_INACTIVE_CYCLE_THRESHOLD &&
 					source.shouldDelete(cacheItem)
 				) {
@@ -525,6 +527,7 @@ export class MetadataManager {
 		for (const cacheItem of markedForDelete) {
 			if (
 				cacheItem.subscriptions.length === 0 &&
+				!cacheItem.dirty &&
 				cacheItem.cyclesWithoutListeners > METADATA_CACHE_INACTIVE_CYCLE_THRESHOLD &&
 				source.shouldDelete(cacheItem)
 			) {
