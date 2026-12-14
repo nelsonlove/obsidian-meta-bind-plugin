@@ -373,11 +373,21 @@ export class MetadataManager {
 
 				// if the cache is dirty, sync the changes to the external source
 				if (cacheItem.dirty) {
+					// a write can land while the write-back is in flight, and the write-back may already
+					// have read the older value, so only clear `dirty` if no write happened in the meantime
+					const writeCount = cacheItem.writeCount;
 					try {
 						await source.syncExternal(cacheItem);
-						cacheItem.dirty = false;
+						cacheItem.syncFailureReported = false;
+						if (cacheItem.writeCount === writeCount) {
+							cacheItem.dirty = false;
+						}
 					} catch (e) {
-						console.warn(`failed to sync changes to external source for ${source.id}`, e);
+						// the write-back is retried every cycle, but only reported once until it succeeds
+						if (!cacheItem.syncFailureReported) {
+							cacheItem.syncFailureReported = true;
+							console.warn(`failed to sync changes to external source for ${source.id}`, e);
+						}
 					}
 				}
 				// decrease the external write lock duration
@@ -390,7 +400,9 @@ export class MetadataManager {
 					cacheItem.cyclesWithoutListeners += 1;
 				}
 				// if the cache is inactive, check if it should be deleted
+				// a dirty cache is never deleted, since its changes have not reached the external source yet
 				if (
+					!cacheItem.dirty &&
 					cacheItem.cyclesWithoutListeners > METADATA_CACHE_INACTIVE_CYCLE_THRESHOLD &&
 					source.shouldDelete(cacheItem)
 				) {
@@ -411,6 +423,7 @@ export class MetadataManager {
 		for (const cacheItem of markedForDelete) {
 			if (
 				cacheItem.subscriptions.length === 0 &&
+				!cacheItem.dirty &&
 				cacheItem.cyclesWithoutListeners > METADATA_CACHE_INACTIVE_CYCLE_THRESHOLD &&
 				source.shouldDelete(cacheItem)
 			) {
@@ -439,6 +452,7 @@ export class MetadataManager {
 
 		const cacheItem = source.writeCache(structuredClone(value), bindTarget);
 		cacheItem.dirty = true;
+		cacheItem.writeCount += 1;
 		cacheItem.externalWriteLock = METADATA_CACHE_EXTERNAL_WRITE_LOCK_DURATION;
 		this.notifyListeners(bindTarget, updateSourceUuid);
 	}
@@ -582,6 +596,8 @@ export class MetadataManager {
 			subscriptions: [],
 			externalWriteLock: 0,
 			dirty: false,
+			writeCount: 0,
+			syncFailureReported: false,
 			cyclesWithoutListeners: 0,
 		};
 	}
